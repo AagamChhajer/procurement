@@ -2,7 +2,7 @@
 title: Procurement Decision RL Environment
 emoji: 📦
 colorFrom: blue
-colorTo: orange
+colorTo: green
 sdk: docker
 pinned: false
 app_port: 8000
@@ -54,6 +54,11 @@ Server endpoints are exposed via `server/app.py` using OpenEnv `create_app`.
 - `delay_order`: postpone by `delay_days`
 - `negotiate_price`: request discount with `supplier_id`, `negotiate_delta`
 
+Negotiation behavior:
+- the environment supports `negotiate_price` after supplier selection context is established,
+- acceptance difficulty scales with task difficulty and dynamic mode,
+- hard task grading includes a negotiation component.
+
 ## Tasks and Graders
 
 The environment rotates tasks on each `reset()` in this order:
@@ -66,7 +71,7 @@ Each task score is deterministic and clamped to [0.0, 1.0].
 ### Weighting
 - Easy: `0.70*cost + 0.20*quality + 0.10*credibility`
 - Medium: `0.40*cost + 0.40*delivery + 0.20*credibility`
-- Hard: `0.30*cost + 0.25*delivery + 0.20*credibility + 0.15*quality + 0.10*payment (+ split bonus)`
+- Hard: `0.27*cost + 0.22*delivery + 0.18*credibility + 0.13*quality + 0.10*payment + 0.10*negotiation (+ split bonus)`
 
 ### Penalties
 - invalid actions
@@ -96,6 +101,14 @@ Environment variables:
 - `HF_TOKEN` (or `API_KEY`)
 - `LOCAL_IMAGE_NAME` (optional, if using Docker image startup)
 - `ENV_BASE_URL` (optional, default `http://localhost:8000`)
+- `PROCUREMENT_SEED` (optional, default `42`)
+- `PROCUREMENT_DIFFICULTY_MODE` (`static` or `dynamic`)
+- `LLM_JUDGE_WEIGHT` (optional, default `0.0`, max recommended `0.3`)
+
+LLM-as-judge note:
+- deterministic grader remains the primary score,
+- optional LLM judge can be blended in inference only when `LLM_JUDGE_WEIGHT > 0`,
+- keep `LLM_JUDGE_WEIGHT=0.0` for strict reproducibility.
 
 Run baseline:
 

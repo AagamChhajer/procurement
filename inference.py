@@ -40,6 +40,7 @@ API_BASE_URL = os.getenv("API_BASE_URL", "https://router.huggingface.co/v1")
 MODEL_NAME = os.getenv("MODEL_NAME", "Qwen/Qwen2.5-72B-Instruct")
 BENCHMARK = "procurement"
 MAX_STEPS = 12
+LLM_JUDGE_WEIGHT = max(0.0, min(float(os.getenv("LLM_JUDGE_WEIGHT", "0.0")), 0.3))
 
 
 def log_start(task: str, env: str, model: str) -> None:
@@ -91,7 +92,7 @@ def _pick_common_payment(payments_a: Sequence[str], payments_b: Sequence[str]) -
     return _pick_payment(payments_a)
 
 
-def _choose_action_heuristic(obs: ProcurementObservation) -> ProcurementAction:
+def _choose_action_heuristic(obs: ProcurementObservation, allow_hard_negotiation: bool = True) -> ProcurementAction:
     remaining = obs.requirement.remaining_quantity
     ranked = _supplier_rank(obs)
 
@@ -125,6 +126,12 @@ def _choose_action_heuristic(obs: ProcurementObservation) -> ProcurementAction:
 
     # Hard task: split across two suppliers to improve reliability and timing.
     ranked.sort(key=lambda x: (0.45 * x["price"] + 0.35 * x["delivery"] - 0.20 * x["cred"]))
+
+    # For harder episodes, attempt negotiation at most once before placing split orders.
+    if allow_hard_negotiation and not obs.past_selections:
+        target = ranked[0]
+        return ProcurementAction(action_type="negotiate_price", supplier_id=target["id"], negotiate_delta=0.04)
+
     top = ranked[:2] if len(ranked) >= 2 else [ranked[0], ranked[0]]
     q1 = max(1, int(remaining * 0.6))
     q2 = max(1, remaining - q1)
@@ -177,6 +184,34 @@ def _score_episode(last_obs: ProcurementObservation, done: bool) -> Tuple[float,
     return score, success
 
 
+def _llm_judge_episode(client: OpenAI, task_id: str, trajectory: List[str], deterministic_score: float) -> Optional[float]:
+    if not API_KEY or LLM_JUDGE_WEIGHT <= 0.0:
+        return None
+
+    prompt = (
+        "Rate procurement trajectory quality from 0.0 to 1.0 based on practicality, negotiation quality, and risk control. "
+        "Return only a numeric value with at most 3 decimals. "
+        f"Task: {task_id}. Deterministic score: {deterministic_score:.3f}. "
+        f"Trajectory: {' | '.join(trajectory[-8:])}"
+    )
+    try:
+        response = client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=[
+                {"role": "system", "content": "You are a strict procurement evaluator."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.0,
+            max_tokens=16,
+            stream=False,
+        )
+        text = (response.choices[0].message.content or "").strip()
+        judge_score = float(text)
+        return max(0.0, min(1.0, judge_score))
+    except Exception:
+        return None
+
+
 async def run_task(client: OpenAI, env: ProcurementEnv, expected_task: str) -> float:
     result = await env.reset()
     obs = result.observation
@@ -190,8 +225,10 @@ async def run_task(client: OpenAI, env: ProcurementEnv, expected_task: str) -> f
                 break
 
     rewards: List[float] = []
+    trajectory: List[str] = []
     steps_taken = 0
     done = False
+    hard_negotiation_used = False
 
     log_start(task=obs.task.task_id, env=BENCHMARK, model=MODEL_NAME)
 
@@ -199,7 +236,8 @@ async def run_task(client: OpenAI, env: ProcurementEnv, expected_task: str) -> f
         if done:
             break
 
-        heuristic_action = _choose_action_heuristic(obs)
+        allow_negotiation = not hard_negotiation_used
+        heuristic_action = _choose_action_heuristic(obs, allow_hard_negotiation=allow_negotiation)
         ranked = _supplier_rank(obs)
         tiebreak = _llm_tiebreak(client, obs, ranked)
 
@@ -228,11 +266,21 @@ async def run_task(client: OpenAI, env: ProcurementEnv, expected_task: str) -> f
 
         action_str = action.model_dump_json(exclude_none=True)
         log_step(step=step, action=action_str, reward=reward, done=done, error=error)
+        trajectory.append(f"step={step}; action={action_str}; reward={reward:.2f}; done={str(done).lower()}")
+
+        if action.action_type == "negotiate_price" and obs.task.task_id == "task_hard":
+            hard_negotiation_used = True
 
         if done:
             break
 
     score, success = _score_episode(obs, done)
+    judge_score = _llm_judge_episode(client, obs.task.task_id, trajectory, score)
+    if judge_score is not None:
+        score = ((1.0 - LLM_JUDGE_WEIGHT) * score) + (LLM_JUDGE_WEIGHT * judge_score)
+        score = max(0.0, min(1.0, score))
+        success = done and score >= 0.50
+
     log_end(success=success, steps=steps_taken, score=score, rewards=rewards)
     return score
 

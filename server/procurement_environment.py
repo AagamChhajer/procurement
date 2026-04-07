@@ -9,8 +9,9 @@
 from __future__ import annotations
 
 import os
+import random
 from dataclasses import dataclass
-from typing import Dict, List
+from typing import Dict, List, Optional
 from uuid import uuid4
 
 from openenv.core.env_server.interfaces import Environment
@@ -49,6 +50,7 @@ class TaskConfig:
     urgency: str
     reward_weights: Dict[str, float]
     max_steps: int
+    negotiation_difficulty: float
 
 
 TASK_SEQUENCE: List[TaskConfig] = [
@@ -64,6 +66,7 @@ TASK_SEQUENCE: List[TaskConfig] = [
         urgency="medium",
         reward_weights={"cost": 0.70, "quality": 0.20, "credibility": 0.10, "delivery": 0.0, "payment": 0.0},
         max_steps=8,
+        negotiation_difficulty=0.25,
     ),
     TaskConfig(
         task_id="task_medium",
@@ -77,6 +80,7 @@ TASK_SEQUENCE: List[TaskConfig] = [
         urgency="high",
         reward_weights={"cost": 0.40, "quality": 0.00, "credibility": 0.20, "delivery": 0.40, "payment": 0.0},
         max_steps=10,
+        negotiation_difficulty=0.45,
     ),
     TaskConfig(
         task_id="task_hard",
@@ -88,8 +92,9 @@ TASK_SEQUENCE: List[TaskConfig] = [
         deadline_days=10,
         quality_threshold=0.82,
         urgency="high",
-        reward_weights={"cost": 0.30, "quality": 0.15, "credibility": 0.20, "delivery": 0.25, "payment": 0.10},
+        reward_weights={"cost": 0.27, "quality": 0.13, "credibility": 0.18, "delivery": 0.22, "payment": 0.10, "negotiation": 0.10},
         max_steps=12,
+        negotiation_difficulty=0.65,
     ),
 ]
 
@@ -177,6 +182,12 @@ class ProcurementEnvironment(Environment):
         self._deadline_target_days = self._task_config.deadline_days
         self._quality_threshold_target = self._task_config.quality_threshold
         self._budget_target = self._task_config.budget
+        self._base_seed = int(os.getenv("PROCUREMENT_SEED", "42"))
+        self._rng = random.Random(self._base_seed)
+        self._last_selected_supplier_id: Optional[str] = None
+        self._negotiation_attempts: Dict[str, int] = {}
+        self._negotiation_successes = 0
+        self._baseline_supplier_prices: Dict[str, float] = {}
 
     def reset(self) -> ProcurementObservation:
         """Reset environment state and rotate to next task."""
@@ -188,6 +199,7 @@ class ProcurementEnvironment(Environment):
 
         self._suppliers = [supplier.model_copy(deep=True) for supplier in BASE_SUPPLIERS]
         self._apply_dynamic_difficulty()
+        self._baseline_supplier_prices = {supplier.supplier_id: supplier.price_per_unit for supplier in self._suppliers}
         self._orders = []
         self._remaining_quantity = self._required_quantity_target
         self._budget_remaining = self._budget_target
@@ -195,6 +207,10 @@ class ProcurementEnvironment(Environment):
         self._invalid_actions = 0
         self._episode_done = False
         self._delayed_days = 0
+        self._last_selected_supplier_id = None
+        self._negotiation_attempts = {}
+        self._negotiation_successes = 0
+        self._rng = random.Random(self._base_seed + (self._reset_count * 100) + self._task_index)
 
         valid_suppliers = [s for s in self._suppliers if s.quality_score >= self._quality_threshold_target]
         self._best_unit_price = min(s.price_per_unit for s in valid_suppliers)
@@ -261,6 +277,9 @@ class ProcurementEnvironment(Environment):
                 "dynamic_level": round(self._dynamic_level, 4),
                 "difficulty_mode": self._difficulty_mode,
                 "raw_reward": round(raw_reward, 4),
+                "seed": self._base_seed,
+                "negotiation_attempts": dict(self._negotiation_attempts),
+                "negotiation_successes": self._negotiation_successes,
             }
         )
 
@@ -299,20 +318,38 @@ class ProcurementEnvironment(Environment):
         return 0.03 * action.delay_days
 
     def _handle_negotiation(self, action: ProcurementAction) -> float:
-        if not action.supplier_id or action.negotiate_delta is None:
+        target_supplier_id = action.supplier_id or self._last_selected_supplier_id
+        if not target_supplier_id or action.negotiate_delta is None:
             return self._invalidate_action("missing_negotiation_input")
 
-        supplier = self._find_supplier(action.supplier_id)
+        supplier = self._find_supplier(target_supplier_id)
         if not supplier:
             return self._invalidate_action("supplier_not_found")
 
+        attempts = self._negotiation_attempts.get(target_supplier_id, 0) + 1
+        self._negotiation_attempts[target_supplier_id] = attempts
+
         requested_discount = action.negotiate_delta
-        if requested_discount > 0.15:
+        max_discount = max(0.03, 0.14 - (self._task_config.negotiation_difficulty * 0.07) - (self._dynamic_level * 0.02))
+        if requested_discount > max_discount:
             return self._invalidate_action("discount_too_large")
 
+        acceptance_score = (
+            supplier.credibility_score
+            - self._task_config.negotiation_difficulty
+            - (0.08 * (attempts - 1))
+            - (requested_discount * 2.2)
+            + (self._rng.random() * 0.05)
+        )
+        if acceptance_score < 0.15:
+            supplier.credibility_score = max(0.0, round(supplier.credibility_score - 0.01, 4))
+            return 0.05
+
+        previous_price = supplier.price_per_unit
         supplier.price_per_unit = round(supplier.price_per_unit * (1.0 - requested_discount), 2)
-        supplier.credibility_score = max(0.0, round(supplier.credibility_score - requested_discount * 0.10, 4))
-        return 0.01
+        supplier.credibility_score = max(0.0, round(supplier.credibility_score - requested_discount * 0.08, 4))
+        self._negotiation_successes += 1
+        return 0.0
 
     def _place_order(self, supplier_id: str, quantity: int, payment_method: str) -> float:
         if quantity <= 0:
@@ -347,6 +384,7 @@ class ProcurementEnvironment(Environment):
                 credibility_score=supplier.credibility_score,
             )
         )
+        self._last_selected_supplier_id = supplier_id
         return 0.0
 
     def _score_components(self) -> Dict[str, float]:
@@ -380,6 +418,11 @@ class ProcurementEnvironment(Environment):
             unique_suppliers = len({order.supplier_id for order in self._orders})
             split_bonus = min(unique_suppliers / 3.0, 1.0) * 0.10
 
+        total_negotiation_attempts = sum(self._negotiation_attempts.values())
+        negotiation_score = 0.0
+        if total_negotiation_attempts > 0:
+            negotiation_score = min(self._negotiation_successes / total_negotiation_attempts, 1.0)
+
         components: Dict[str, float] = {
             "progress": round(progress_ratio, 4),
             "cost_score": round(cost_score, 4),
@@ -388,6 +431,7 @@ class ProcurementEnvironment(Environment):
             "delivery_score": round(delivery_score, 4),
             "payment_score": round(weighted_payment, 4),
             "split_bonus": round(split_bonus, 4),
+            "negotiation_score": round(negotiation_score, 4),
         }
 
         weighted_total = (
@@ -396,6 +440,7 @@ class ProcurementEnvironment(Environment):
             + self._task_config.reward_weights.get("credibility", 0.0) * weighted_cred
             + self._task_config.reward_weights.get("delivery", 0.0) * delivery_score
             + self._task_config.reward_weights.get("payment", 0.0) * weighted_payment
+            + self._task_config.reward_weights.get("negotiation", 0.0) * negotiation_score
             + split_bonus
         )
 
