@@ -1,0 +1,32 @@
+spec_version: 1
+name: procurement
+type: space
+runtime: fastapi
+app: server.app:app
+port: 8000
+metadata:
+  environment_name: Procurement Decision RL Environment
+  domain: electronics_manufacturing
+  description: >-
+    Simulates procurement officer decisions for raw material sourcing with
+    cost, quality, delivery, credibility, and payment trade-offs.
+  tasks:
+    - id: task_easy
+      difficulty: easy
+      objective: choose cheapest valid supplier
+      grading:
+        score_range: [0.0, 1.0]
+        formula: 0.70*cost + 0.20*quality + 0.10*credibility
+    - id: task_medium
+      difficulty: medium
+      objective: balance price and delivery under strict deadline
+      grading:
+        score_range: [0.0, 1.0]
+        formula: 0.40*cost + 0.40*delivery + 0.20*credibility
+    - id: task_hard
+      difficulty: hard
+      objective: split order and optimize cost, delivery, quality, reliability, payment
+      grading:
+        score_range: [0.0, 1.0]
+        formula: 0.30*cost + 0.25*delivery + 0.20*credibility + 0.15*quality + 0.10*payment
+
