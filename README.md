@@ -158,3 +158,39 @@ After deployment:
 - docs: `/docs`
 - health: `/health`
 - reset endpoint: `/reset`
+
+## Quick Demo Flow (Playground)
+
+Quick demo flow someone can run:
+1. Click Reset.
+2. In Raw JSON, note:
+   - `task.task_id`
+   - `supplier_options`
+   - `requirement.remaining_quantity`
+3. For easy task:
+   - Action Type: `select_supplier`
+   - `supplier_id`: `Supplier_C`
+   - `quantity`: `500`
+   - `payment_method`: `net30`
+4. Click Step.
+5. Observe `reward`, `total_score`, and `done`.
+6. Click Reset again for next task.
+
+Example values for each action:
+
+- `select_supplier`
+  - `supplier_id`: `Supplier_D`
+  - `quantity`: `200`
+  - `payment_method`: `net30`
+
+- `split_order`
+  - `supplier_splits`:
+    `[ {"supplier_id":"Supplier_D","quantity":300}, {"supplier_id":"Supplier_A","quantity":200} ]`
+  - `payment_method`: `upfront`
+
+- `delay_order`
+  - `delay_days`: `1`
+
+- `negotiate_price`
+  - `supplier_id`: `Supplier_D`
+  - `negotiate_delta`: `0.04`
