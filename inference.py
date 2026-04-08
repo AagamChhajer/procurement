@@ -34,8 +34,8 @@ def _load_local_env() -> None:
 
 _load_local_env()
 
-IMAGE_NAME = os.getenv("LOCAL_IMAGE_NAME") or os.getenv("IMAGE_NAME")
-API_KEY = os.getenv("HF_TOKEN") or os.getenv("API_KEY")
+LOCAL_IMAGE_NAME = os.getenv("LOCAL_IMAGE_NAME") or os.getenv("IMAGE_NAME")
+HF_TOKEN = os.getenv("HF_TOKEN") or os.getenv("API_KEY")
 API_BASE_URL = os.getenv("API_BASE_URL", "https://router.huggingface.co/v1")
 MODEL_NAME = os.getenv("MODEL_NAME", "Qwen/Qwen2.5-72B-Instruct")
 BENCHMARK = "procurement"
@@ -146,7 +146,7 @@ def _choose_action_heuristic(obs: ProcurementObservation, allow_hard_negotiation
 
 
 def _llm_tiebreak(client: OpenAI, obs: ProcurementObservation, candidates: List[Dict]) -> Optional[str]:
-    if not API_KEY or not candidates:
+    if not HF_TOKEN or not candidates:
         return None
 
     summary = ", ".join(
@@ -185,7 +185,7 @@ def _score_episode(last_obs: ProcurementObservation, done: bool) -> Tuple[float,
 
 
 def _llm_judge_episode(client: OpenAI, task_id: str, trajectory: List[str], deterministic_score: float) -> Optional[float]:
-    if not API_KEY or LLM_JUDGE_WEIGHT <= 0.0:
+    if not HF_TOKEN or LLM_JUDGE_WEIGHT <= 0.0:
         return None
 
     prompt = (
@@ -286,10 +286,10 @@ async def run_task(client: OpenAI, env: ProcurementEnv, expected_task: str) -> f
 
 
 async def main() -> None:
-    client = OpenAI(base_url=API_BASE_URL, api_key=API_KEY or "")
+    client = OpenAI(base_url=API_BASE_URL, api_key=HF_TOKEN or "")
 
-    if IMAGE_NAME:
-        env_candidate = ProcurementEnv.from_docker_image(IMAGE_NAME)
+    if LOCAL_IMAGE_NAME:
+        env_candidate = ProcurementEnv.from_docker_image(LOCAL_IMAGE_NAME)
         env = await env_candidate if asyncio.iscoroutine(env_candidate) else env_candidate
     else:
         env = ProcurementEnv(base_url=os.getenv("ENV_BASE_URL", "http://localhost:8000"))
