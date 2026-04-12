@@ -40,7 +40,18 @@ API_BASE_URL = os.getenv("API_BASE_URL", "https://router.huggingface.co/v1")
 MODEL_NAME = os.getenv("MODEL_NAME", "Qwen/Qwen2.5-72B-Instruct")
 BENCHMARK = "procurement"
 MAX_STEPS = 12
-LLM_JUDGE_WEIGHT = max(0.0, min(float(os.getenv("LLM_JUDGE_WEIGHT", "0.0")), 0.3))
+ENV_BASE_URL = os.getenv("ENV_BASE_URL")
+USE_DOCKER_IMAGE = os.getenv("USE_DOCKER_IMAGE", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _safe_float(value: str, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+LLM_JUDGE_WEIGHT = max(0.0, min(_safe_float(os.getenv("LLM_JUDGE_WEIGHT", "0.0"), 0.0), 0.3))
 
 
 def log_start(task: str, env: str, model: str) -> None:
@@ -79,6 +90,8 @@ def _supplier_rank(obs: ProcurementObservation) -> List[Dict]:
 
 
 def _pick_payment(payments: Sequence[str]) -> str:
+    if not payments:
+        return "net30"
     for preferred in ("net30", "credit", "net15", "upfront"):
         if preferred in payments:
             return preferred
@@ -145,8 +158,8 @@ def _choose_action_heuristic(obs: ProcurementObservation, allow_hard_negotiation
     )
 
 
-def _llm_tiebreak(client: OpenAI, obs: ProcurementObservation, candidates: List[Dict]) -> Optional[str]:
-    if not HF_TOKEN or not candidates:
+def _llm_tiebreak(client: Optional[OpenAI], obs: ProcurementObservation, candidates: List[Dict]) -> Optional[str]:
+    if client is None or not HF_TOKEN or not candidates:
         return None
 
     summary = ", ".join(
@@ -184,8 +197,10 @@ def _score_episode(last_obs: ProcurementObservation, done: bool) -> Tuple[float,
     return score, success
 
 
-def _llm_judge_episode(client: OpenAI, task_id: str, trajectory: List[str], deterministic_score: float) -> Optional[float]:
-    if not HF_TOKEN or LLM_JUDGE_WEIGHT <= 0.0:
+def _llm_judge_episode(
+    client: Optional[OpenAI], task_id: str, trajectory: List[str], deterministic_score: float
+) -> Optional[float]:
+    if client is None or not HF_TOKEN or LLM_JUDGE_WEIGHT <= 0.0:
         return None
 
     prompt = (
@@ -212,16 +227,26 @@ def _llm_judge_episode(client: OpenAI, task_id: str, trajectory: List[str], dete
         return None
 
 
-async def run_task(client: OpenAI, env: ProcurementEnv, expected_task: str) -> float:
-    result = await env.reset()
-    obs = result.observation
+async def run_task(client: Optional[OpenAI], env: ProcurementEnv, expected_task: str) -> float:
+    try:
+        result = await env.reset()
+        obs = result.observation
+    except Exception as exc:
+        log_start(task=expected_task, env=BENCHMARK, model=MODEL_NAME)
+        log_step(step=0, action="{}", reward=0.0, done=True, error=f"reset_failed:{type(exc).__name__}")
+        log_end(success=False, steps=0, score=0.0, rewards=[])
+        return 0.0
 
     if obs.task.task_id != expected_task:
         # Keep reset deterministic and continue until we hit the expected task.
         for _ in range(3):
-            result = await env.reset()
-            obs = result.observation
-            if obs.task.task_id == expected_task:
+            try:
+                result = await env.reset()
+                obs = result.observation
+                if obs.task.task_id == expected_task:
+                    break
+            except Exception:
+                # Fall back to current observation if reset retries fail.
                 break
 
     rewards: List[float] = []
@@ -255,11 +280,16 @@ async def run_task(client: OpenAI, env: ProcurementEnv, expected_task: str) -> f
                 payment_method=_pick_payment(payments),
             )
 
-        result = await env.step(action)
-        obs = result.observation
-        reward = float(result.reward or 0.0)
-        done = bool(result.done)
-        error = None
+        try:
+            result = await env.step(action)
+            obs = result.observation
+            reward = float(result.reward or 0.0)
+            done = bool(result.done)
+            error = None
+        except Exception as exc:
+            reward = 0.0
+            done = True
+            error = f"step_failed:{type(exc).__name__}"
 
         rewards.append(reward)
         steps_taken = step
@@ -286,13 +316,24 @@ async def run_task(client: OpenAI, env: ProcurementEnv, expected_task: str) -> f
 
 
 async def main() -> None:
-    client = OpenAI(base_url=API_BASE_URL, api_key=HF_TOKEN or "")
+    client: Optional[OpenAI] = None
+    env: Optional[ProcurementEnv] = None
 
-    if LOCAL_IMAGE_NAME:
-        env_candidate = ProcurementEnv.from_docker_image(LOCAL_IMAGE_NAME)
-        env = await env_candidate if asyncio.iscoroutine(env_candidate) else env_candidate
-    else:
-        env = ProcurementEnv(base_url=os.getenv("ENV_BASE_URL", "http://localhost:7860"))
+    try:
+        client = OpenAI(base_url=API_BASE_URL, api_key=HF_TOKEN or "")
+    except Exception:
+        client = None
+
+    try:
+        # Default to local env server; only use Docker startup when explicitly enabled.
+        if USE_DOCKER_IMAGE and LOCAL_IMAGE_NAME:
+            env_candidate = ProcurementEnv.from_docker_image(LOCAL_IMAGE_NAME)
+            env = await env_candidate if asyncio.iscoroutine(env_candidate) else env_candidate
+        else:
+            env = ProcurementEnv(base_url=ENV_BASE_URL or "http://127.0.0.1:7860")
+    except Exception as exc:
+        print(f"[END] success=false steps=0 score=0.000 rewards= error=init_failed:{type(exc).__name__}", flush=True)
+        return
 
     try:
         scores: Dict[str, float] = {}
@@ -305,10 +346,16 @@ async def main() -> None:
             f"rewards={scores['task_easy']:.2f},{scores['task_medium']:.2f},{scores['task_hard']:.2f}",
             flush=True,
         )
+    except Exception as exc:
+        print(f"[END] success=false steps=0 score=0.000 rewards= error=runtime_failed:{type(exc).__name__}", flush=True)
     finally:
-        close_result = env.close()
-        if asyncio.iscoroutine(close_result):
-            await close_result
+        if env is not None:
+            try:
+                close_result = env.close()
+                if asyncio.iscoroutine(close_result):
+                    await close_result
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
