@@ -292,7 +292,7 @@ async def main() -> None:
         env_candidate = ProcurementEnv.from_docker_image(LOCAL_IMAGE_NAME)
         env = await env_candidate if asyncio.iscoroutine(env_candidate) else env_candidate
     else:
-        env = ProcurementEnv(base_url=os.getenv("ENV_BASE_URL", "http://localhost:8000"))
+        env = ProcurementEnv(base_url=os.getenv("ENV_BASE_URL", "http://localhost:7860"))
 
     try:
         scores: Dict[str, float] = {}

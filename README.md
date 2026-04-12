@@ -5,7 +5,7 @@ colorFrom: blue
 colorTo: green
 sdk: docker
 pinned: false
-app_port: 8000
+app_port: 7860
 base_path: /web
 tags:
   - openenv
@@ -100,7 +100,7 @@ Environment variables:
 - `MODEL_NAME`
 - `HF_TOKEN` (or `API_KEY`)
 - `LOCAL_IMAGE_NAME` (optional, if using Docker image startup)
-- `ENV_BASE_URL` (optional, default `http://localhost:8000`)
+- `ENV_BASE_URL` (optional, default `http://localhost:7860`)
 - `PROCUREMENT_SEED` (optional, default `42`)
 - `PROCUREMENT_DIFFICULTY_MODE` (`static` or `dynamic`)
 - `LLM_JUDGE_WEIGHT` (optional, default `0.0`, max recommended `0.3`)
@@ -127,7 +127,7 @@ uv sync
 Run server:
 
 ```bash
-uvicorn server.app:app --host 0.0.0.0 --port 8000 --reload
+uvicorn server.app:app --host 0.0.0.0 --port 7860 --reload
 ```
 
 Run validation:
@@ -142,7 +142,7 @@ Build and run:
 
 ```bash
 docker build -t procurement-env:latest .
-docker run --rm -p 8000:8000 procurement-env:latest
+docker run --rm -p 7860:7860 procurement-env:latest
 ```
 
 ## Hugging Face Space
